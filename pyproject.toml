@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "speak-tts"
+version = "1.0.0"
+description = "Read markdown/text aloud with local TTS (EN/HE/RU): piper for instant CPU synthesis, chatterbox for expressive GPU reads"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Ann T." }]
+keywords = ["tts", "text-to-speech", "piper", "chatterbox", "hebrew", "russian", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "piper-tts>=1.6",
+    "numpy",
+    "dicta-onnx>=1.0",
+]
+
+[project.optional-dependencies]
+# The expressive GPU engine (--engine chatterbox / --voice cloning).
+# setuptools<81 is required: newer versions drop pkg_resources, which breaks
+# resemble-perth (chatterbox's audio watermarker) at model-load time.
+chatterbox = ["chatterbox-tts", "setuptools<81"]
+dev = ["pytest"]
+
+[project.scripts]
+speak = "speak:main"
+
+[tool.setuptools]
+py-modules = ["speak"]
