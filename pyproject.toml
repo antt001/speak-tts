@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "speak-tts"
 version = "1.0.0"
-description = "Read markdown/text aloud with local TTS (EN/HE/RU): piper for instant CPU synthesis, chatterbox for expressive GPU reads"
+description = "Read markdown/text aloud with local TTS (EN/HE/RU): kokoro for natural English, piper for Hebrew/Russian, chatterbox for expressive GPU reads"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "Ann T." }]
-keywords = ["tts", "text-to-speech", "piper", "chatterbox", "hebrew", "russian", "cli"]
+keywords = ["tts", "text-to-speech", "kokoro", "piper", "chatterbox", "hebrew", "russian", "cli"]
 classifiers = [
     "Environment :: Console",
     "Operating System :: POSIX :: Linux",
@@ -18,8 +18,8 @@ classifiers = [
 ]
 dependencies = [
     "piper-tts>=1.6",
+    "kokoro-onnx>=0.4",
     "numpy",
-    "dicta-onnx>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -27,10 +27,24 @@ dependencies = [
 # setuptools<81 is required: newer versions drop pkg_resources, which breaks
 # resemble-perth (chatterbox's audio watermarker) at model-load time.
 chatterbox = ["chatterbox-tts", "setuptools<81"]
-dev = ["pytest"]
+# Hebrew nikud (vowel marks) before synthesis — much better Hebrew pronunciation.
+# dicta-onnx pins onnxruntime==1.21.1, which has no Python 3.14+ wheels; see the
+# README for installing it there. Older dicta-onnx releases are broken.
+hebrew = ["dicta-onnx>=1.0.9"]
+dev = ["pytest", "ruff"]
 
 [project.scripts]
-speak = "speak:main"
+speak = "speak_tts.cli:main"
 
-[tool.setuptools]
-py-modules = ["speak"]
+[tool.setuptools.packages.find]
+include = ["speak_tts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]

@@ -1,19 +1,11 @@
-import os
-import sys
-import wave
-
-import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from speak import (  # noqa: E402
+from speak_tts.text import (
     MAX_CHUNK,
     chunk_text,
     detect_lang,
     normalize_text,
-    part_target_sec,
-    save_wav,
+    prepare,
     strip_markdown,
 )
 
@@ -37,6 +29,32 @@ class TestStripMarkdown:
     def test_bare_urls_become_link(self):
         assert "example.com" not in strip_markdown("go to https://example.com/x?y=1 today")
 
+    def test_snake_case_kept(self):
+        assert strip_markdown("call get_user_name now") == "call get_user_name now"
+
+    def test_underscore_emphasis_unwrapped(self):
+        assert strip_markdown("an __important__ word") == "an important word"
+
+    def test_nested_list_items_kept(self):
+        out = strip_markdown("- top item\n    - nested item\n- next")
+        assert out.split("\n") == ["top item", "nested item", "next"]
+
+    def test_list_continuation_paragraph_kept(self):
+        out = strip_markdown("1. step one\n\n    more about step one\n")
+        assert "more about step one" in out
+
+    def test_indented_code_block_dropped(self):
+        out = strip_markdown("Intro paragraph.\n\n    x = compute()\n    y = x + 1\n\nAfter.")
+        assert "compute" not in out and "y = x" not in out
+        assert "Intro paragraph." in out and "After." in out
+
+    def test_comparison_signs_not_treated_as_html(self):
+        assert strip_markdown("if a < b and c > d then") == "if a < b and c > d then"
+
+    def test_html_tags_and_comments_removed(self):
+        out = strip_markdown("one <br/> two <!-- hidden --> three <b>four</b>")
+        assert out.split() == ["one", "two", "three", "four"]
+
 
 class TestNormalizeText:
     def test_stacked_punctuation_collapsed(self):
@@ -44,6 +62,9 @@ class TestNormalizeText:
 
     def test_emoji_stripped(self):
         assert normalize_text("done 🎉🎉 next").split() == ["done", "next"]
+
+    def test_curly_apostrophes_kept(self):
+        assert normalize_text("don’t ‘quote’ it’s") == "don't 'quote' it's"
 
     def test_hebrew_and_russian_kept(self):
         text = "שלום עולם, привет мир."
@@ -69,6 +90,17 @@ class TestChunkText:
         chunks = chunk_text(text)
         assert all(len(c) <= MAX_CHUNK for c in chunks)
 
+    def test_oversized_sentence_after_short_one(self):
+        text = "Short sentence here, with enough words to pass thirty. " + "word " * 200
+        chunks = chunk_text(text)
+        assert all(len(c) <= MAX_CHUNK for c in chunks)
+        assert chunks[0].startswith("Short sentence")
+
+    def test_hard_cut_respects_max_len(self):
+        chunks = chunk_text("x" * 600)
+        assert all(len(c) <= MAX_CHUNK for c in chunks)
+        assert "".join(chunks) == "x" * 600
+
     def test_tiny_chunks_merged(self):
         chunks = chunk_text("Hi. " * 5)
         assert len(chunks) == 1
@@ -90,22 +122,12 @@ class TestDetectLang:
         assert detect_lang(text) == lang
 
 
-class TestSaveWav:
-    def test_roundtrip(self, tmp_path):
-        sr = 22050
-        samples = (np.sin(np.linspace(0, 440 * 2 * np.pi, sr)) * 20000).astype(np.int16).reshape(1, -1)
-        path = str(tmp_path / "out.wav")
-        save_wav(path, samples, sr)
-        with wave.open(path) as w:
-            assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, sr)
-            back = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-        assert np.array_equal(back, samples[0])
+class TestPrepare:
+    def test_markdown_detected_without_md_extension(self):
+        assert prepare("# Title\n\nSee [docs](https://x.y) now.") == ["Title See docs now."]
 
+    def test_plain_text_untouched_by_markdown_rules(self):
+        assert prepare("keep_this name") == ["keep_this name"]
 
-class TestPartTargetSec:
-    def test_first_part_flushes_immediately(self):
-        assert part_target_sec(0.0) == 0.0
-
-    def test_grows_then_caps(self):
-        assert part_target_sec(20.0) == 10.0
-        assert part_target_sec(1000.0) == 45.0
+    def test_empty(self):
+        assert prepare("  🎉  ") == []

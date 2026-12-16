@@ -1,33 +1,13 @@
-#!/usr/bin/env python
-"""speak — read markdown/text aloud with local TTS (EN/HE/RU).
-
-Two engines: piper (default — instant start, CPU, deterministic) and
-chatterbox (expressive, voice cloning, GPU; used automatically when
---voice/--temperature/--exaggeration are given).
-
-Usage:
-  speak notes.md                 # play with TUI (pause, seek, speed, progress)
-  speak --lang he doc.txt        # force language
-  speak --engine chatterbox f.md # expressive GPU engine
-  speak --out audio.mp3 notes.md # save instead of playing
-  echo "hello there" | speak     # read stdin
-
-Playback controls:
-  SPACE pause/resume · LEFT/RIGHT seek ±10s (whole document) · UP/DOWN speed ±0.25
-  < > previous/next part · q quit
+"""Streaming player: a generator thread synthesizes parts while mpv plays them,
+under a small TUI with global seek across parts.
 
 Seeking past the buffered edge jumps generation to the seek target instead of
 waiting for everything in between; skipped chunks are backfilled afterwards.
 """
 
-import argparse
-import json
-import logging
 import os
-import re
 import select
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -36,114 +16,18 @@ import threading
 import time
 import tty
 import types
-import warnings
-import wave
 
 import numpy as np
 
-LANGS = ["en", "he", "ru"]
-MAX_CHUNK = 280       # chars per model call (quality degrades beyond this)
+from .audio import save_wav
+from .mpv import MpvIPC
+
 GROUP_SEC = 45        # steady-state part length
 SILENCE_SEC = 0.25
 SEEK_STEP = 10.0
 SPEED_STEP = 0.25
 DEFAULT_RATE = 0.065  # sec of speech per char, until measured
-DEFAULT_TEMPERATURE = 0.6   # chatterbox only
-DEFAULT_EXAGGERATION = 0.4  # chatterbox only
-DATA_HOME = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-DICTA_MODEL_DEFAULT = os.path.join(DATA_HOME, "speak", "dicta-1.0.int8.onnx")
-DICTA_MODEL_URL = ("https://github.com/thewh1teagle/dicta-onnx/releases/download/"
-                   "model-files-v1.0/dicta-1.0.int8.onnx")
-PIPER_VOICE_DIR = os.environ.get("SPEAK_VOICE_DIR", os.path.join(DATA_HOME, "piper", "voices"))
-PIPER_VOICES = {  # override per-language with SPEAK_PIPER_VOICE_<LANG> (name or path)
-    "en": "en_US-lessac-medium",
-    "he": "he_IL-saspeech-medium",
-    "ru": "ru_RU-irina-medium",
-}
 TUI_LINES = 4
-
-
-def strip_markdown(text: str) -> str:
-    text = re.sub(r"```.*?```", " Code block skipped. ", text, flags=re.DOTALL)
-    text = re.sub(r"^( {4}|\t).*$", "", text, flags=re.MULTILINE)  # indented code
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)  # images -> alt
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links -> text
-    text = re.sub(r"<[^>]+>", " ", text)  # html tags
-    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
-    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)  # bullets
-    text = re.sub(r"^\s*\d+\.\s+", "", text, flags=re.MULTILINE)
-    text = re.sub(r"^\s*>+\s?", "", text, flags=re.MULTILINE)  # blockquotes
-    text = re.sub(r"^\s*[-*_]{3,}\s*$", "", text, flags=re.MULTILINE)  # hr
-    text = re.sub(r"^\s*\|?[-:| ]+\|[-:| ]*$", "", text, flags=re.MULTILINE)  # table rules
-    text = text.replace("|", " , ")
-    text = re.sub(r"(\*\*|__|\*|_|~~)(.+?)\1", r"\2", text)
-    text = re.sub(r"https?://\S+", " link ", text)
-    return text
-
-
-def normalize_text(text: str) -> str:
-    """Remove TTS trigger material: emoji/symbols the model turns into noises,
-    and stacked punctuation ("!!!", "?!") that reliably causes yelling."""
-    text = re.sub(r"[^\w\s.,!?;:()\[\]'\"«»„“”׳״%°$€₪&+=/@#*—–…-]", " ", text)
-    text = re.sub(r"([!?])\1+", r"\1", text)
-    text = re.sub(r"[!?]{2,}", "?", text)
-    text = re.sub(r"\.{3,}", "…", text)
-    text = re.sub(r"\*+", " ", text)
-    return text
-
-
-def chunk_text(text: str, max_len: int = MAX_CHUNK) -> list[str]:
-    text = re.sub(r"\s+", " ", text).strip()
-    # sentence-ish split; covers Latin, Cyrillic, and Hebrew punctuation
-    sentences = re.split(r"(?<=[.!?…;:])\s+", text)
-    chunks, cur = [], ""
-    for s in sentences:
-        s = s.strip()
-        if not s:
-            continue
-        while len(s) > max_len:  # oversized sentence: split on commas/spaces
-            cut = s.rfind(",", 0, max_len)
-            if cut < max_len // 2:
-                cut = s.rfind(" ", 0, max_len)
-            if cut <= 0:
-                cut = max_len
-            chunks.append((cur + " " + s[:cut + 1]).strip() if cur else s[:cut + 1].strip())
-            cur, s = "", s[cut + 1:].strip()
-        if cur and len(cur) + len(s) + 1 > max_len:
-            chunks.append(cur)
-            cur = s
-        else:
-            cur = f"{cur} {s}".strip()
-    if cur:
-        chunks.append(cur)
-    # merge tiny chunks into neighbors — near-empty inputs make the model ramble
-    merged: list[str] = []
-    for c in chunks:
-        if merged and (len(c) < 30 or len(merged[-1]) < 30) and len(merged[-1]) + len(c) + 1 <= max_len:
-            merged[-1] = f"{merged[-1]} {c}"
-        else:
-            merged.append(c)
-    return merged
-
-
-def detect_lang(text: str) -> str:
-    """Script-based detection — en/he/ru use disjoint alphabets."""
-    counts = [
-        ("he", len(re.findall(r"[֐-׿]", text))),
-        ("ru", len(re.findall(r"[Ѐ-ӿ]", text))),
-        ("en", len(re.findall(r"[A-Za-z]", text))),
-    ]
-    lang, n = max(counts, key=lambda c: c[1])
-    return lang if n else "en"
-
-
-def save_wav(path: str, samples: np.ndarray, sr: int):
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(np.ascontiguousarray(samples, dtype="<i2").tobytes())
 
 
 def fmt_time(sec: float) -> str:
@@ -151,52 +35,6 @@ def fmt_time(sec: float) -> str:
     if sec >= 3600:
         return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
     return f"{sec // 60:02d}:{sec % 60:02d}"
-
-
-class MpvIPC:
-    """Minimal thread-safe JSON IPC client for a running mpv --input-ipc-server."""
-
-    def __init__(self, sock_path: str, proc: subprocess.Popen, timeout: float = 15.0):
-        self.sock = socket.socket(socket.AF_UNIX)
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                self.sock.connect(sock_path)
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                if proc.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("mpv IPC socket did not appear")
-                time.sleep(0.1)
-        self.sock.settimeout(5.0)  # a wedged mpv must raise, not hang the UI
-        self.buf = b""
-        self.rid = 0
-        self.lock = threading.Lock()
-
-    def cmd(self, *args):
-        with self.lock:
-            self.rid += 1
-            payload = json.dumps({"command": list(args), "request_id": self.rid})
-            self.sock.sendall(payload.encode() + b"\n")
-            while True:
-                while b"\n" not in self.buf:
-                    data = self.sock.recv(4096)
-                    if not data:
-                        raise ConnectionResetError("mpv closed IPC")
-                    self.buf += data
-                line, self.buf = self.buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                obj = json.loads(line)
-                if obj.get("request_id") == self.rid:  # skip async event messages
-                    return obj.get("data")
-
-    def get(self, prop: str):
-        try:
-            return self.cmd("get_property", prop)
-        except (TimeoutError, socket.timeout):
-            return None
-        except Exception:
-            return None
 
 
 class GenState:
@@ -569,7 +407,7 @@ class Player:
 
         out = "" if first else f"\x1b[{TUI_LINES - 1}A\r"
         lines = [line1, line2, line3, line4]
-        out += "\n".join(f"{l[:cols]}\x1b[K" for l in lines)
+        out += "\n".join(f"{line[:cols]}\x1b[K" for line in lines)
         sys.stderr.write(out)
         sys.stderr.flush()
 
@@ -581,10 +419,16 @@ class Player:
             stdin=subprocess.DEVNULL,
         )
         rc = 0
+        failure = None  # printed after the TUI is torn down
+        mpv_exit = None  # set if mpv exited on its own (we only ever stop it in cleanup)
         gen_thread = None
         tty_fd, tty_saved = None, None
         try:
-            ipc = MpvIPC(sock_path, proc)
+            try:
+                ipc = MpvIPC(sock_path, proc)
+            except RuntimeError:
+                failure = "mpv did not start (check that `mpv --no-video somefile.wav` works)"
+                return 1  # the finally block still cleans up
             with self.state.lock:
                 self.state.gen_t0 = time.monotonic()
             gen_thread = threading.Thread(target=self.generate, args=(ipc,), daemon=True)
@@ -612,8 +456,10 @@ class Player:
                 else:
                     time.sleep(0.15)
                 s = self.state.snapshot()
-                if s.error and not s.parts:
-                    print(f"\nspeak: generation failed: {s.error}", file=sys.stderr)
+                # a dead generator can't deliver more audio: stop once playback
+                # has nothing left to play instead of buffering forever
+                if s.error and (not s.parts or s.jump_wait or bool(ipc.get("idle-active"))):
+                    failure = f"generation failed: {s.error}"
                     rc = 1
                     break
                 if not self.tick_playlist(ipc):
@@ -629,9 +475,13 @@ class Player:
                     last_plain = time.monotonic()
         except KeyboardInterrupt:
             rc = 130
-        except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError):
-            pass  # mpv went away — treat as end of session
+        except OSError as e:  # includes broken pipe / reset / IPC timeout
+            if proc.poll() is None:  # mpv still alive: a real IPC failure
+                failure = f"lost contact with mpv: {e}"
+                rc = 1
+            # otherwise mpv exited; reported below from its exit code
         finally:
+            mpv_exit = proc.poll()
             self.stop.set()
             if tty_fd is not None and tty_saved is not None:
                 termios.tcsetattr(tty_fd, termios.TCSADRAIN, tty_saved)
@@ -648,274 +498,9 @@ class Player:
             if gen_thread is not None:
                 gen_thread.join(timeout=2.0)
             shutil.rmtree(self.tmpdir, ignore_errors=True)
+            if failure is None and mpv_exit:  # non-zero: mpv crashed or rejected its options
+                failure = f"mpv exited unexpectedly (exit code {mpv_exit})"
+                rc = 1
+            if failure:
+                print(f"speak: {failure}", file=sys.stderr)
         return rc
-
-
-def _download(url: str, dest: str, label: str):
-    import urllib.request
-
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    print(f"speak: downloading {label}\n  → {dest}", file=sys.stderr)
-    tmp = dest + ".part"
-    try:
-        urllib.request.urlretrieve(url, tmp)
-        os.replace(tmp, dest)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def _load_dicta():
-    """Load the dicta diacritizer; the model is fetched on first Hebrew use."""
-    dicta_model = os.path.expanduser(os.environ.get("DICTA_MODEL", DICTA_MODEL_DEFAULT))
-    if not os.path.exists(dicta_model):
-        if dicta_model != DICTA_MODEL_DEFAULT:  # custom path: never download over it
-            print(f"speak: dicta model not found at {dicta_model}; Hebrew nikud skipped", file=sys.stderr)
-            return None
-        try:
-            _download(DICTA_MODEL_URL, dicta_model, "dicta Hebrew diacritics model (~300MB, one-time)")
-        except OSError as e:
-            print(f"speak: dicta download failed ({e}); Hebrew nikud skipped", file=sys.stderr)
-            return None
-    from dicta_onnx import Dicta
-
-    return Dicta(dicta_model)
-
-
-def make_piper_synth(lang: str):
-    """Load a piper voice for `lang`; returns (synth, sample_rate)."""
-    from piper import PiperVoice
-
-    name = os.environ.get(f"SPEAK_PIPER_VOICE_{lang.upper()}", PIPER_VOICES[lang])
-    path = os.path.expanduser(name)
-    if os.path.sep not in path:
-        path = os.path.join(PIPER_VOICE_DIR, f"{name}.onnx")
-    if not os.path.exists(path):
-        if os.path.sep in os.path.expanduser(name):  # explicit path: never download over it
-            print(f"speak: piper voice not found: {path}", file=sys.stderr)
-            raise SystemExit(1)
-        import pathlib
-
-        from piper.download_voices import download_voice
-
-        os.makedirs(PIPER_VOICE_DIR, exist_ok=True)
-        print(f"speak: downloading piper voice {name} (~60MB, one-time)\n"
-              f"  → {PIPER_VOICE_DIR}", file=sys.stderr)
-        try:
-            download_voice(name, pathlib.Path(PIPER_VOICE_DIR))
-        except Exception as e:  # noqa: BLE001 — bad name and network errors alike
-            print(f"speak: voice download failed: {e}", file=sys.stderr)
-            raise SystemExit(1)
-    voice = PiperVoice.load(path)
-
-    # piper's Hebrew phonemization is far better on vowelized text
-    dicta = _load_dicta() if lang == "he" else None
-
-    def synth(chunk: str):
-        if dicta is not None:
-            chunk = dicta.add_diacritics(chunk)
-        parts = [c.audio_int16_array for c in voice.synthesize(chunk)]
-        if not parts:
-            return np.zeros((1, 1), dtype=np.int16)
-        return np.concatenate(parts).reshape(1, -1)
-
-    return synth, voice.config.sample_rate
-
-
-def make_chatterbox_synth(args, lang: str, qc: dict):
-    """Load Chatterbox multilingual; returns (synth, sample_rate)."""
-    # keep the terminal clean for the TUI
-    os.environ.setdefault("TQDM_DISABLE", "1")
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
-    warnings.filterwarnings("ignore")
-    logging.getLogger("chatterbox").setLevel(logging.ERROR)
-
-    # load the model from the local cache without network round-trips; the hub
-    # is only contacted on first run when the model isn't downloaded yet
-    hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-    if os.path.isdir(os.path.join(hf_home, "hub", "models--ResembleAI--chatterbox", "snapshots")):
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
-
-    try:
-        import torch
-        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
-    except ImportError:
-        print("speak: the chatterbox engine is not installed — piper (the default) still works.\n"
-              "  install it with: pip install 'speak-tts[chatterbox]'  (from a checkout: pip install '.[chatterbox]')",
-              file=sys.stderr)
-        raise SystemExit(1)
-
-    if lang == "he":
-        # chatterbox calls Dicta() argless, but dicta-onnx >=1.0 needs a model
-        # path — pre-seed its tokenizer global so diacritization works
-        dicta = _load_dicta()
-        if dicta is not None:
-            from chatterbox.models.tokenizers import tokenizer as cb_tokenizer
-
-            cb_tokenizer._dicta = dicta
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cpu":
-        print("speak: no CUDA GPU — chatterbox on CPU is much slower than realtime; "
-              "the default piper engine is recommended", file=sys.stderr)
-    print(f"speak: loading model on {device}…", file=sys.stderr)
-    model = ChatterboxMultilingualTTS.from_pretrained(device=device)
-
-    temperature = args.temperature if args.temperature is not None else DEFAULT_TEMPERATURE
-    gen_kwargs = {
-        "language_id": lang,
-        "temperature": temperature,
-        "exaggeration": args.exaggeration if args.exaggeration is not None else DEFAULT_EXAGGERATION,
-    }
-    if args.voice:
-        gen_kwargs["audio_prompt_path"] = args.voice
-
-    # the alignment analyzer warns when generation runs past the text (the
-    # usual cause of gibberish/noise tails) — capture that as a retry signal
-    tail_flag = {"hit": False}
-
-    class _AlignHandler(logging.Handler):
-        def emit(self, record):
-            tail_flag["hit"] = True
-
-    align_logger = logging.getLogger("chatterbox.models.t3.inference.alignment_stream_analyzer")
-    align_logger.setLevel(logging.WARNING)
-    align_logger.addHandler(_AlignHandler(logging.WARNING))
-    align_logger.propagate = False
-
-    def to_int16(wav):
-        return (wav.clamp(-1, 1).numpy() * 32767.0).astype(np.int16)
-
-    def synth(chunk: str):
-        """Generate with quality control: reject overlong/underlong output and
-        alignment-warned runs (hallucination signatures), retry colder."""
-        candidates = []
-        for attempt in range(3):
-            torch.manual_seed(int.from_bytes(os.urandom(4), "little"))
-            kwargs = dict(gen_kwargs)
-            kwargs["temperature"] = max(temperature - 0.1 * attempt, 0.3)
-            tail_flag["hit"] = False
-            wav = model.generate(chunk, **kwargs).cpu()
-            dur = wav.shape[1] / model.sr
-            too_long = dur > max(3.0, len(chunk) * 0.16 + 1.0)
-            too_short = dur < len(chunk) * 0.02
-            suspect = too_long or too_short or (tail_flag["hit"] and dur > len(chunk) * 0.12)
-            if not suspect:
-                if attempt > 0:
-                    qc["fixes"] += 1
-                return to_int16(wav)
-            candidates.append((dur, wav))
-        # nothing passed: least-duration candidate is least likely to contain
-        # a hallucinated tail
-        qc["fixes"] += 1
-        return to_int16(min(candidates, key=lambda c: c[0])[1])
-
-    return synth, model.sr
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(prog="speak", description=__doc__.splitlines()[0])
-    ap.add_argument("file", nargs="?", help="markdown/text file (default: stdin)")
-    ap.add_argument("--clip", action="store_true", help="read text from the clipboard")
-    ap.add_argument("--lang", choices=LANGS + ["auto"], default="auto")
-    ap.add_argument("--engine", choices=["piper", "chatterbox", "auto"], default="auto",
-                    help="TTS engine (auto: piper, or chatterbox when "
-                         "--voice/--temperature/--exaggeration are given)")
-    ap.add_argument("--out", help="save to .wav/.mp3 instead of playing")
-    ap.add_argument("--voice", help="reference .wav for voice cloning (chatterbox)")
-    ap.add_argument("--speed", type=float, default=1.0, help="initial playback speed")
-    ap.add_argument("--temperature", type=float, default=None,
-                    help=f"chatterbox sampling temperature (default {DEFAULT_TEMPERATURE}); "
-                         "lower = fewer artifacts, flatter delivery")
-    ap.add_argument("--exaggeration", type=float, default=None,
-                    help=f"chatterbox emotion intensity (default {DEFAULT_EXAGGERATION}); "
-                         "lower = calmer voice")
-    ap.add_argument("--dry-run", action="store_true", help="print extracted text and exit")
-    args = ap.parse_args()
-
-    if args.clip:
-        clip_cmd = None
-        if shutil.which("wl-paste"):
-            clip_cmd = ["wl-paste", "--no-newline"]
-        elif shutil.which("xclip"):
-            clip_cmd = ["xclip", "-selection", "clipboard", "-o"]
-        if clip_cmd is None:
-            print("speak: no clipboard tool found (wl-paste/xclip)", file=sys.stderr)
-            return 1
-        res = subprocess.run(clip_cmd, capture_output=True)
-        text = res.stdout.decode("utf-8", errors="replace")
-        is_md = False
-        name = "clipboard"
-    elif args.file:
-        with open(args.file, encoding="utf-8") as f:
-            text = f.read()
-        is_md = args.file.endswith((".md", ".markdown"))
-        name = os.path.basename(args.file)
-    else:
-        text = sys.stdin.read()
-        is_md = False
-        name = "stdin"
-
-    if is_md or re.search(r"^#{1,6}\s|```|\[.+\]\(.+\)", text, flags=re.MULTILINE):
-        text = strip_markdown(text)
-    text = normalize_text(text)
-
-    chunks = chunk_text(text)
-    if not chunks:
-        print("speak: no readable text found", file=sys.stderr)
-        return 1
-
-    lang = args.lang if args.lang != "auto" else detect_lang(text)
-
-    wants_cb = bool(args.voice or args.temperature is not None or args.exaggeration is not None)
-    engine = args.engine if args.engine != "auto" else ("chatterbox" if wants_cb else "piper")
-    if engine == "piper" and wants_cb:
-        print("speak: --voice/--temperature/--exaggeration are chatterbox-only; ignored",
-              file=sys.stderr)
-
-    print(f"speak: {len(chunks)} chunks, lang={lang}, engine={engine}", file=sys.stderr)
-
-    if args.dry_run:
-        print("\n---\n".join(chunks))
-        return 0
-
-    if not args.out and not shutil.which("mpv"):
-        print("speak: mpv not found — install mpv, or use --out FILE", file=sys.stderr)
-        return 1
-
-    qc = {"fixes": 0}
-    if engine == "piper":
-        synth, sr = make_piper_synth(lang)
-    else:
-        synth, sr = make_chatterbox_synth(args, lang, qc)
-
-    silence = np.zeros((1, int(sr * SILENCE_SEC)), dtype=np.int16)
-
-    if args.out:
-        pieces = []
-        for i, chunk in enumerate(chunks, 1):
-            print(f"speak: generating {i}/{len(chunks)}", file=sys.stderr)
-            pieces += [synth(chunk), silence]
-        wav = np.concatenate(pieces, axis=1)
-        if args.out.endswith(".mp3"):
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                save_wav(tmp.name, wav, sr)
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", tmp.name, "-b:a", "128k", args.out],
-                check=True,
-            )
-            os.unlink(tmp.name)
-        else:
-            save_wav(args.out, wav, sr)
-        if qc["fixes"]:
-            print(f"speak: {qc['fixes']} chunks retried for artifacts", file=sys.stderr)
-        print(f"speak: saved {args.out}", file=sys.stderr)
-        return 0
-
-    player = Player(name, lang, chunks, synth, sr, silence, args.speed, qc, engine=engine)
-    return player.run()
-
-
-if __name__ == "__main__":
-    sys.exit(main())

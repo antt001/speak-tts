@@ -4,44 +4,47 @@ Local, offline TTS CLI — reads markdown/text aloud in English, Hebrew, and
 Russian, with a streaming playback TUI (pause, global seek, speed, progress).
 No cloud, no API keys; everything runs on your machine.
 
-Two engines:
+Three engines:
 
-| | **piper** (default) | **chatterbox** (optional) |
-|---|---|---|
-| Model | [piper voices](https://huggingface.co/rhasspy/piper-voices) (VITS, ~60MB/voice) | [Chatterbox multilingual](https://huggingface.co/ResembleAI/chatterbox) (MIT, ~0.5B) |
-| Hardware | any CPU | CUDA GPU (runs on CPU, but much slower than realtime) |
-| Startup | ~1s | ~30–60s |
-| Speed | 10–50× realtime | ~1–2× realtime on an RTX 3060 |
-| Artifacts | none (deterministic) | occasional hallucinations (QC retries built in) |
-| Voice | fixed per language, flatter prosody | expressive, `--voice` cloning, emotion controls |
+| | **kokoro** (default, English) | **piper** (default, Hebrew/Russian) | **chatterbox** (optional) |
+|---|---|---|---|
+| Model | [Kokoro-82M](https://github.com/thewh1teagle/kokoro-onnx) (Apache-2.0, ~310MB) | [piper voices](https://huggingface.co/rhasspy/piper-voices) (VITS, ~60MB/voice) | [Chatterbox multilingual](https://huggingface.co/ResembleAI/chatterbox) (MIT, ~0.5B) |
+| Hardware | any CPU | any CPU | CUDA GPU (runs on CPU, but much slower than realtime) |
+| Startup | ~2s | ~1s | ~30–60s |
+| Speed | ~1.4× realtime (CPU) | 10–50× realtime | ~1–2× realtime on an RTX 3060 |
+| Artifacts | none (deterministic) | none (deterministic) | occasional hallucinations (QC retries built in) |
+| Voice | natural; `af_heart` by default | fixed per language, flatter prosody | expressive, `--voice` cloning, emotion controls |
 
-`--engine auto` (the default) picks piper, unless `--voice`, `--temperature`,
+`--engine auto` (the default) picks kokoro for English and piper for Hebrew
+and Russian (kokoro has no voices for those), unless `--voice`, `--temperature`,
 or `--exaggeration` is given — those are chatterbox-only and switch the engine
 automatically.
 
 ## Install
 
 Requires Python ≥3.10, Linux, and [mpv](https://mpv.io) for playback
-(`--out` works without it). From a checkout:
+(`--out` works without it; non-`.wav` output needs ffmpeg). From a checkout:
 
 ```sh
-pip install .                 # piper engine only — CPU, no GPU needed
+pip install .                 # kokoro + piper engines — CPU, no GPU needed
+pip install '.[hebrew]'       # + Hebrew nikud (vowel marks) for better Hebrew
 pip install '.[chatterbox]'   # + the expressive GPU engine (pulls in torch)
 ```
 
 (or `pipx install .` for an isolated install of the base engine.)
 
-That's it — piper voices (~60MB per language) and the dicta Hebrew
-diacritics model (~300MB, Hebrew only) are downloaded automatically on first
-use and cached under `~/.local/share/`.
+That's it — the Kokoro model (~340MB, English), piper voices (~60MB per
+language) and, with the `hebrew` extra, the dicta diacritics model (~300MB)
+are downloaded automatically on first use and cached under `~/.local/share/`.
+After that, speak runs fully offline.
 
 ## Usage
 
 ```sh
-speak notes.md                 # playback starts ~instantly
+speak notes.md                 # playback starts within ~1–2s
 speak --engine chatterbox f.md # expressive GPU engine
 speak --lang he doc.txt        # force language (default: auto-detect en/he/ru)
-speak --out audio.mp3 notes.md # save instead of playing
+speak --out audio.mp3 notes.md # save instead of playing (.wav, or any format via ffmpeg)
 speak --voice ref.wav file.md  # clone a voice (implies chatterbox)
 speak --speed 1.5 notes.md     # start at faster playback speed
 echo "hello" | speak           # read stdin (any command output)
@@ -58,7 +61,7 @@ speak draws its own 4-line TUI; mpv runs headless underneath as the audio
 engine (driven over its IPC socket).
 
 ```
- ♪ notes.md · en · piper · 1.25× · ▶ playing · part 3/7+
+ ♪ notes.md · en · kokoro · 1.25× · ▶ playing · part 3/7+
  ███████████▒▒▒▒▒▒░░░░░░░░░░░░░░░ 04:12/~12:30
  buffer: 5 parts / 07:40 ready · generating 62% (12.3× realtime)
  SPACE pause · ←/→ ±10s · ↑/↓ speed · </> part · q quit
@@ -73,8 +76,9 @@ engine (driven over its IPC socket).
 - **Seeking past the buffered edge jumps generation to the seek target**
   (status `⏭ jumping`) instead of waiting for everything in between — rapid
   skips compound and land within one chunk. Skipped regions are backfilled
-  afterwards; seeking back into one jumps there too. (Mostly a chatterbox
-  concern — piper outruns playback so far that jumps rarely surface.)
+  afterwards; seeking back into one jumps there too. (Kokoro and chatterbox
+  generate only somewhat faster than realtime, so jumps do surface there; piper
+  outruns playback so far that they rarely do.)
 
 | Key | Action |
 |---|---|
@@ -87,6 +91,11 @@ engine (driven over its IPC socket).
 Quitting mid-listen cancels the remaining generation and cleans up temp files.
 
 ## Voices & languages
+
+English uses Kokoro's `af_heart` voice, stored in `$XDG_DATA_HOME/speak/kokoro`.
+Pick another with `SPEAK_KOKORO_VOICE=bf_emma speak notes.md` (`a…` voices are
+American, `b…` British; an invalid name lists the options), or use piper for
+English with `--engine piper`.
 
 Default piper voices: `en_US-lessac-medium`, `he_IL-saspeech-medium`,
 `ru_RU-irina-medium`, stored in `$XDG_DATA_HOME/piper/voices` (shared with
@@ -103,8 +112,18 @@ script-based (Hebrew/Cyrillic/Latin character counts).
 
 **Hebrew** text is pre-diacritized with [dicta](https://github.com/thewh1teagle/dicta-onnx)
 before synthesis on both engines — TTS phonemization is far better on
-vowelized text. Set `DICTA_MODEL` to use an existing model file instead of
-the auto-downloaded one.
+vowelized text. This needs the `hebrew` extra; without it Hebrew is still read,
+just unvowelized (speak says so when it starts). Set `DICTA_MODEL` to use an
+existing model file instead of the auto-downloaded one.
+
+`dicta-onnx` (>= 1.0.9; older releases are broken) pins `onnxruntime==1.21.1`,
+which has no wheels for Python 3.14+, so `pip install '.[hebrew]'` fails there.
+Install it without its pins instead — it works with current onnxruntime:
+
+```sh
+pip install tokenizers
+pip install --no-deps 'dicta-onnx>=1.0.9'
+```
 
 **Russian** rarely-ambiguous word stress may be off (no stress dictionary).
 
@@ -134,14 +153,35 @@ Model weights cache under `HF_HOME`.
 
 ```sh
 pip install -e '.[dev]'
-pytest
+pytest           # no models or audio device needed
+ruff check .
 ```
+
+Layout (`speak_tts/`):
+
+| Module | Does |
+|---|---|
+| `cli.py` | argument parsing, reading input, wiring the rest together |
+| `text.py` | markdown stripping, normalization, chunking, language detection |
+| `engines/` | `kokoro.py`, `piper.py`, `chatterbox.py` (+ `dicta.py` for Hebrew); `choose_engine()` / `load_engine()` in `__init__.py` |
+| `player.py` | streaming player: generator thread, document timeline, global seek, TUI |
+| `mpv.py` | JSON IPC client for the headless mpv that plays the audio |
+| `audio.py`, `download.py` | WAV/ffmpeg export; model downloads |
+
+An engine is a module with `make_synth(lang, ...) -> (synth, sample_rate)`,
+where `synth(text)` returns mono int16 samples shaped `(1, n)`. Player logic
+is tested against a fake mpv (`tests/test_player.py`).
 
 `examples/` has small text fixtures in all three languages
 (`speak examples/he.txt`).
 
 ## License
 
-MIT. Note that the default engine depends on
-[piper1-gpl](https://github.com/OHF-Voice/piper1-gpl) (GPL-3.0, installed
-from PyPI as `piper-tts`); the optional chatterbox engine is MIT.
+MIT. Note the licenses of what it runs on:
+
+- **kokoro**: [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) is MIT and the
+  Kokoro-82M model and voices are Apache-2.0, but its phonemizer
+  (`phonemizer-fork`, using espeak-ng) is GPL-3.0.
+- **piper**: [piper1-gpl](https://github.com/OHF-Voice/piper1-gpl) is GPL-3.0
+  (installed from PyPI as `piper-tts`).
+- **chatterbox** (optional) is MIT.
