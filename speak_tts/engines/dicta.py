@@ -1,6 +1,8 @@
 """Hebrew diacritization (nikud): TTS phonemizers read vowelized Hebrew far better.
 
-Optional — needs the ``hebrew`` extra (dicta-onnx). Without it, Hebrew is read
+Optional, and not used by the default Hebrew voice (Noa): only chatterbox and
+other piper Hebrew voices read it. Needs dicta-onnx, installed without its pins
+(it wants an older onnxruntime than Noa does). Without it, those read Hebrew
 unvowelized, which is understandable but mispronounces more words.
 """
 
@@ -21,7 +23,7 @@ TOKENIZER_PATH = os.path.join(DATA_HOME, "speak", "dicta-tokenizer.json")
 TOKENIZER_URL = ("https://huggingface.co/dicta-il/dictabert-large-char-menaked/resolve/"
                  "4dfc20b94565d7868e1c8c00bf039d38c071a062/tokenizer.json")
 MIN_VERSION = (1, 0, 9)  # older releases call the tokenizer wrongly and always fail
-INSTALL_HINT = "install the hebrew extra: pip install 'speak-tts[hebrew]' (see README)"
+INSTALL_HINT = "pip install tokenizers && pip install --no-deps 'dicta-onnx>=1.0.9' (see README)"
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:

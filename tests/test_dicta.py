@@ -24,7 +24,7 @@ def test_not_installed_skips_without_downloading(monkeypatch, capsys, no_downloa
     monkeypatch.setattr(dicta.metadata, "version", fake_version(None))
     assert dicta.load_dicta() is None
     err = capsys.readouterr().err
-    assert "not installed" in err and "speak-tts[hebrew]" in err
+    assert "not installed" in err and "--no-deps" in err
 
 
 @pytest.mark.parametrize("installed", ["1.0.0", "1.0.2", "1.0.8"])

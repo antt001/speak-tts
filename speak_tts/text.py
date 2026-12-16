@@ -55,7 +55,9 @@ def normalize_text(text: str) -> str:
     """Remove TTS trigger material: emoji/symbols the model turns into noises,
     and stacked punctuation ("!!!", "?!") that reliably causes yelling."""
     text = re.sub(r"[‘’‚‛′]", "'", text)  # curly apostrophes: "don’t" must stay one word
-    text = re.sub(r"[^\w\s.,!?;:()\[\]'\"«»„“”׳״%°$€₪&+=/@#*—–…-]", " ", text)
+    text = text.replace("\u05be", "-")  # Hebrew hyphen
+    # \u0591-\u05c7: Hebrew vowel marks aren't \w; a space in their place would split the word
+    text = re.sub(r"[^\w\s\u0591-\u05c7.,!?;:()\[\]'\"«»„“”׳״%°$€₪&+=/@#*—–…-]", " ", text)
     text = re.sub(r"([!?])\1+", r"\1", text)
     text = re.sub(r"[!?]{2,}", "?", text)
     text = re.sub(r"\.{3,}", "…", text)

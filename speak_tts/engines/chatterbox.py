@@ -33,7 +33,7 @@ def make_synth(lang: str, qc: dict, voice: str | None = None,
         import torch
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS
     except ImportError:
-        print("speak: the chatterbox engine is not installed — piper (the default) still works.\n"
+        print("speak: the chatterbox engine is not installed — the default engines still work.\n"
               "  install it with: pip install 'speak-tts[chatterbox]'  (from a checkout: pip install '.[chatterbox]')",
               file=sys.stderr)
         raise SystemExit(1) from None
@@ -50,7 +50,7 @@ def make_synth(lang: str, qc: dict, voice: str | None = None,
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cpu":
         print("speak: no CUDA GPU — chatterbox on CPU is much slower than realtime; "
-              "the default piper engine is recommended", file=sys.stderr)
+              "the default engine is recommended", file=sys.stderr)
     print(f"speak: loading model on {device}…", file=sys.stderr)
     model = ChatterboxMultilingualTTS.from_pretrained(device=device)
 
